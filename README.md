@@ -108,7 +108,7 @@ resource "aws_s3_bucket" "silver_zone" {
 resource "aws_emr_cluster" "main" {
   name          = "infra-demo-etl"
   release_label = "emr-7.5.0"
-  applications  = ["Spark", "Hadoop", "Ganglia"]
+  applications  = ["Spark", "Hadoop"]
   service_role  = aws_iam_role.emr_service.arn
 
   ec2_attributes {
@@ -400,20 +400,21 @@ infra-monitoring-demo/
 
 | Service | Spec | Est. Cost/month |
 |---------|------|-----------------|
-| EMR Master (1 × m5.xlarge) | On-Demand, always running | ~$175 |
-| EMR Core (2 × m5.xlarge) | On-Demand, always running | ~$350 |
-| EMR Task (4 × m5.xlarge) | Spot (~60% of On-Demand) | ~$210 |
-| Redshift (2 × dc2.large) | Multi-Node cluster | ~$360 |
+| EMR Master (1 × m5.xlarge) | On-Demand (~$0.296/hr incl. EMR) | ~$216 |
+| EMR Core (2 × m5.xlarge) | On-Demand (~$0.296/hr × 2) | ~$432 |
+| EMR Task (4 × m5.xlarge) | Spot (~60% of On-Demand) | ~$519 |
+| Redshift (2 × dc2.large) | Multi-Node ($0.314/hr × 2) | ~$458 |
 | S3 (Raw + Silver zones) | ~500GB total, Standard | ~$12 |
 | AMP | Metrics ingestion + storage | ~$15 |
 | AMG | 1 editor workspace | ~$9 |
 | NAT Gateway | 1 AZ | ~$35 |
 | CloudWatch | Metrics + Alarms + Logs | ~$20 |
-| **Total** | | **~$1,186/month** |
+| **Total** | | **~$1,716/month** |
 
+> Prices based on ap-northeast-1 (Tokyo) On-Demand rates. EMR pricing = EC2 cost + EMR surcharge.
 > For demo purposes, use `terraform apply` → run demo → `terraform destroy` to minimize cost.
-> A 4-hour demo session costs approximately **$6.50**.
-> Spot Instances save ~$140/month compared to all On-Demand.
+> A 4-hour demo session costs approximately **$9.40**.
+> Spot Instances save ~$346/month compared to all On-Demand for Task nodes.
 
 ## Prerequisites
 
