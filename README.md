@@ -37,7 +37,7 @@
 │  │             ├── MSK built-in Prometheus metrics                     │    │
 │  │             ├── OpenSearch CloudWatch metrics (via YACE exporter)   │    │
 │  │             ├── RDS CloudWatch metrics (via YACE exporter)          │    │
-│  │             ├── Consumer /metrics (Prometheus remote write)         │    │
+│  │             ├── Consumer /metrics (scraped by ADOT → remote write)  │    │
 │  │             └── ECS container metrics (via AWS Distro for OTel)    │    │
 │  └─────────────────────────────────────────────────────────────────────┘    │
 │                                                                             │
@@ -47,10 +47,10 @@
 │                                                                             │
 │  ┌───────────────────────────────────────────────────────────────────────┐  │
 │  │  Public Subnets (10.0.101-103.0/24)                                  │  │
-│  │  ┌─────────────────┐  ┌─────────────────┐                            │  │
-│  │  │ ALB (Grafana)   │  │ NAT Gateway     │                            │  │
-│  │  │ :443            │  │ (outbound)      │                            │  │
-│  │  └─────────────────┘  └─────────────────┘                            │  │
+│  │  ┌─────────────────┐                                                  │  │
+│  │  │ NAT Gateway     │  AMG provides its own managed endpoint URL       │  │
+│  │  │ (outbound)      │  (no ALB needed for Grafana)                     │  │
+│  │  └─────────────────┘                                                  │  │
 │  └───────────────────────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -81,9 +81,9 @@
 | Database | **Amazon RDS PostgreSQL** | Managed backups, Multi-AZ failover, monitoring included |
 | Compute | **ECS Fargate** | Serverless containers, no EC2 management, task-level scaling |
 | Monitoring | **AMP + AMG** | Fully managed Prometheus + Grafana, native AWS integration |
-| Metrics pipeline | **ADOT sidecar + Prometheus remote write** | Consumer pushes to AMP, ADOT collects ECS/infra metrics |
+| Metrics pipeline | **ADOT sidecar + Prometheus remote write** | ADOT scrapes consumer `/metrics` and remote writes to AMP |
 | IaC | **Terraform** | Multi-resource orchestration, state management, reproducible |
-| Networking | **VPC with public/private subnets** | MSK/OpenSearch/RDS in private, ALB in public |
+| Networking | **VPC with public/private subnets** | MSK/OpenSearch/RDS in private, NAT GW in public |
 
 ## Infrastructure as Code (Terraform)
 
@@ -100,7 +100,6 @@ terraform/
 ├── rds.tf                   # RDS PostgreSQL instance
 ├── ecs.tf                   # ECS cluster, task definitions, services
 ├── monitoring.tf            # AMP workspace, AMG workspace
-├── alb.tf                   # Application Load Balancer for Grafana
 ├── security-groups.tf       # All SG rules
 ├── iam.tf                   # Task execution roles, service roles
 └── terraform.tfvars         # Environment-specific values
@@ -171,7 +170,7 @@ resource "aws_db_instance" "main" {
 ### Phase 1: Networking & Base Infrastructure
 - VPC with 3 public + 3 private subnets across AZs
 - NAT Gateway for outbound from private subnets
-- Security groups for MSK, OpenSearch, RDS, ECS, ALB
+- Security groups for MSK, OpenSearch, RDS, ECS
 - S3 backend for Terraform state + DynamoDB locking
 
 ### Phase 2: Data Layer
@@ -194,19 +193,19 @@ resource "aws_db_instance" "main" {
 - **Consumer Task**:
   - confluent-kafka + opensearch-py + psycopg2 + prometheus-client
   - Batch 50 → bulk index OpenSearch → PG metadata → manual commit
-  - ADOT sidecar for container metrics
-  - Prometheus remote write to AMP for pipeline metrics
+  - ADOT sidecar scrapes consumer `/metrics` endpoint and remote writes to AMP
+  - ADOT also collects ECS container metrics
 
 ### Phase 4: Monitoring Stack
 - **Amazon Managed Prometheus (AMP)**:
   - Workspace for all metrics ingestion
-  - Sources: MSK Open Monitoring, ADOT (ECS metrics), Consumer remote write
+  - Sources: MSK Open Monitoring, ADOT (scrapes consumer `/metrics` + ECS container metrics)
   - CloudWatch metrics via YACE exporter (runs as ECS task)
   - Alert rules via AMP Rule Groups (same PromQL as self-hosted)
 - **Amazon Managed Grafana (AMG)**:
   - AMP as default datasource
   - 4 dashboards (same panels as Docker version)
-  - ALB for public access with HTTPS
+  - Built-in managed endpoint URL (no ALB needed)
 
 ### Phase 5: Observability Dashboards (4 dashboards in AMG)
 
@@ -251,35 +250,58 @@ aws kafka reboot-broker --cluster-arn $MSK_ARN --broker-ids 2
 # - Automatic recovery (MSK manages broker restart)
 ```
 
-#### Scenario 2: OpenSearch Node Failure
+#### Scenario 2: OpenSearch Cluster Stress
 ```bash
-# Simulate by changing instance count (or use OpenSearch blue/green)
-# More realistic: inject heavy indexing load to trigger circuit breakers
+# Managed OpenSearch doesn't allow direct node stop.
+# Instead, simulate cluster stress via heavy bulk indexing to trigger circuit breakers.
 
-# For demo: Stop consumer → accumulate lag → restart
-# Shows: cluster handles indexing pause gracefully
+# Option A: Scale down from 3 to 2 data nodes via Terraform/Console
+aws opensearch update-domain-config \
+  --domain-name infra-demo-search \
+  --cluster-config InstanceCount=2
 
 # Observe in Grafana (OpenSearch dashboard):
-# - Indexing rate drops to zero
-# - Document count plateaus
-# - Consumer lag grows
-# - Recovery: restart consumer, watch lag drain + indexing resume
+# - Cluster health: GREEN → YELLOW (unassigned replica shards)
+# - Shard rebalancing activity across remaining nodes
+# - JVM memory pressure increases
+# - Indexing continues but with higher latency
+
+# Option B: Inject bulk load to trigger circuit breakers
+# Run a separate load generator pushing large bulk requests
+
+# Recover (scale back to 3 nodes):
+aws opensearch update-domain-config \
+  --domain-name infra-demo-search \
+  --cluster-config InstanceCount=3
+
+# Verify: YELLOW → GREEN, shards rebalanced across 3 nodes
 ```
 
 #### Scenario 3: Slow Consumer
 ```bash
-# Update ECS task definition with SLOW_DELAY_MS=3000
+# Step 1: Register a new task definition revision with SLOW_DELAY_MS
+# (copy current task def, add environment variable, register as new revision)
+aws ecs describe-task-definition --task-definition consumer \
+  --query 'taskDefinition' > /tmp/taskdef.json
+# Edit /tmp/taskdef.json to add {"name":"SLOW_DELAY_MS","value":"3000"} to environment
+aws ecs register-task-definition --cli-input-json file:///tmp/taskdef-slow.json
+
+# Step 2: Update service to use the slow revision
 aws ecs update-service --cluster infra-demo \
   --service consumer \
-  --force-new-deployment \
-  --overrides '{"containerOverrides":[{"name":"consumer","environment":[{"name":"SLOW_DELAY_MS","value":"3000"}]}]}'
+  --task-definition consumer-slow:1 \
+  --force-new-deployment
 
 # Observe in Grafana (Pipeline Health dashboard):
 # - Consumer lag grows linearly
 # - E2E latency climbs
 # - Throughput drops
 
-# Recover: redeploy without SLOW_DELAY_MS
+# Recover: update service back to original task definition
+aws ecs update-service --cluster infra-demo \
+  --service consumer \
+  --task-definition consumer:1 \
+  --force-new-deployment
 ```
 
 ### Phase 7: Documentation & Demo
@@ -297,7 +319,7 @@ infra-monitoring-demo/
 │   ├── main.tf, variables.tf, outputs.tf
 │   ├── vpc.tf, security-groups.tf, iam.tf
 │   ├── msk.tf, opensearch.tf, rds.tf
-│   ├── ecs.tf, alb.tf, monitoring.tf
+│   ├── ecs.tf, monitoring.tf
 │   └── terraform.tfvars
 ├── producer/
 │   ├── Dockerfile
@@ -346,11 +368,10 @@ infra-monitoring-demo/
 | AMP | Metrics ingestion + storage | ~$15 |
 | AMG | 1 workspace | ~$9 |
 | NAT Gateway | 1 AZ | ~$35 |
-| ALB | 1 ALB | ~$20 |
 | CloudWatch | Logs + metrics | ~$10 |
-| **Total** | | **~$524/month** |
+| **Total** | | **~$504/month** |
 
-> For demo purposes, use `terraform apply` → run demo → `terraform destroy` to minimize cost. A 4-hour demo session costs ~$3.
+> For demo purposes, use `terraform apply` → run demo → `terraform destroy` to minimize cost. A 4-hour demo session costs ~$2.80.
 
 ## Prerequisites
 
